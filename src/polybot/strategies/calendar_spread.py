@@ -81,6 +81,12 @@ class CalendarSpreadStrategy(BaseStrategy):
         # Track market questions for pair matching
         self._market_questions: dict[str, str] = {}
 
+        # YES token of each market, and the latest YES-token update per market.
+        # Pair constraints compare YES prices; BaseStrategy._prices is keyed by
+        # token id and also holds NO-token updates, so it can't be used here.
+        self._yes_tokens: dict[str, str] = {}
+        self._yes_prices: dict[str, PriceUpdate] = {}
+
     def _get_config(self) -> StrategyConfig:
         """Get calendar spread config."""
         return CalendarSpreadConfig()
@@ -99,6 +105,7 @@ class CalendarSpreadStrategy(BaseStrategy):
             markets = await self._sqlite.get_active_markets(limit=500)
             for m in markets:
                 self._market_questions[m.id] = m.question
+                self._yes_tokens[m.id] = m.outcome_yes_token
 
         self._logger.info(f"Calendar spread initialized with {len(self._market_questions)} markets")
 
@@ -119,19 +126,25 @@ class CalendarSpreadStrategy(BaseStrategy):
             self._analyses_this_hour = 0
             self._hour_start = now
 
-        # Cooldown check
-        last_signal = self._signal_cooldowns.get(update.market_id, 0)
-        if now - last_signal < self.cal_config.signal_cooldown_sec:
-            return signals
-
-        # Get market question
-        if update.market_id not in self._market_questions:
+        # Get market question and YES token
+        if update.market_id not in self._yes_tokens:
             if self._sqlite:
                 market = await self._sqlite.get_market(update.market_id)
                 if market:
                     self._market_questions[update.market_id] = market.question
-            if update.market_id not in self._market_questions:
+                    self._yes_tokens[update.market_id] = market.outcome_yes_token
+            if update.market_id not in self._yes_tokens:
                 return signals
+
+        # Only YES-token prices take part in pair constraints
+        if update.token_id != self._yes_tokens[update.market_id]:
+            return signals
+        self._yes_prices[update.market_id] = update
+
+        # Cooldown check
+        last_signal = self._signal_cooldowns.get(update.market_id, 0)
+        if now - last_signal < self.cal_config.signal_cooldown_sec:
+            return signals
 
         current_question = self._market_questions[update.market_id]
 
@@ -146,14 +159,14 @@ class CalendarSpreadStrategy(BaseStrategy):
             if relationship.confidence < self.cal_config.min_relationship_confidence:
                 continue
 
-            # Get the other market's price
+            # Get the other market's YES price
             other_market_id = (
                 relationship.market_b_id
                 if relationship.market_a_id == update.market_id
                 else relationship.market_a_id
             )
 
-            other_price = self._prices.get(other_market_id)
+            other_price = self._yes_prices.get(other_market_id)
             if not other_price:
                 continue
 
